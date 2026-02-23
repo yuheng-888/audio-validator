@@ -1,0 +1,13 @@
+# 运行时依赖
+PyQt6>=6.5.0
+mutagen>=1.47.0
+openpyxl>=3.1.0
+
+# 开发/测试依赖
+pytest>=7.4.0
+pytest-cov>=4.1.0
+hypothesis>=6.82.0
+
+# 打包依赖（仅构建时需要）
+# pip install pyinstaller 后执行 pyinstaller build.spec
+pyinstaller>=6.0.0

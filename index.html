@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>音频信息校验工具</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Fira+Sans:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <!-- 用于解析 Excel 文件 -->
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Fira Sans', 'sans-serif'],
+            mono: ['Fira Code', 'monospace'],
+          },
+          colors: {
+            primary: '#0F172A',
+            secondary: '#1E293B',
+            accent: '#3B82F6',
+            success: '#22C55E',
+            danger: '#EF4444',
+            warning: '#F59E0B',
+            surface: '#F8FAFC',
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    /* 自定义滚动条 */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #F1F5F9; border-radius: 3px; }
+    ::-webkit-scrollbar-thumb { background: #94A3B8; border-radius: 3px; }
+    ::-webkit-scrollbar-thumb:hover { background: #64748B; }
+
+    /* 拖拽区域动画 */
+    .drop-zone { transition: all 0.2s ease; }
+    .drop-zone.dragover {
+      border-color: #3B82F6;
+      background-color: #EFF6FF;
+      transform: scale(1.01);
+    }
+
+    /* 标红行动画 */
+    .row-mismatch {
+      background-color: #FEF2F2 !important;
+      animation: flash-red 0.6s ease;
+    }
+    @keyframes flash-red {
+      0% { background-color: #FECACA; }
+      100% { background-color: #FEF2F2; }
+    }
+
+    /* 匹配行 */
+    .row-match { background-color: #F0FDF4; }
+
+    /* 表格行悬停 */
+    tbody tr { transition: background-color 0.15s ease; }
+    tbody tr:hover { filter: brightness(0.97); }
+  </style>
+</head>
+<body class="bg-slate-50 font-sans text-slate-800 min-h-screen">
