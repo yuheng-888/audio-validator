@@ -48,7 +48,8 @@ _FILTER_STATUS_MAP: dict[str, ValidationStatus] = {
 
 # 表格列头定义
 _COLUMN_HEADERS: list[str] = [
-    "文件名",
+    "音频文件名",
+    "文档文件名",
     "采样率(实际)", "采样率(期望)",
     "位深度(实际)", "位深度(期望)",
     "音频格式(实际)", "音频格式(期望)",
@@ -57,19 +58,21 @@ _COLUMN_HEADERS: list[str] = [
     "校验状态",
 ]
 
-_STATUS_COLUMN_INDEX = 11
+_STATUS_COLUMN_INDEX = 12
 
 # 字段名到列索引的映射（实际值列, 期望值列）
 _FIELD_COLUMN_MAP: dict[str, tuple[int, int]] = {
-    "sample_rate": (1, 2),
-    "bit_depth": (3, 4),
-    "audio_format": (5, 6),
-    "channels": (7, 8),
-    "duration": (9, 10),
+    "sample_rate": (2, 3),
+    "bit_depth": (4, 5),
+    "audio_format": (6, 7),
+    "channels": (8, 9),
+    "duration": (10, 11),
 }
 
 _DEFAULT_MISMATCH_BG = QColor(255, 236, 236)
 _DEFAULT_MISMATCH_FONT = QColor(185, 28, 28)
+_AUDIO_NAME_COLOR = QColor(30, 99, 216)
+_DOC_NAME_COLOR = QColor(0, 121, 107)
 
 
 class ResultTableWidget(QTableWidget):
@@ -143,11 +146,13 @@ class ResultTableWidget(QTableWidget):
         self.setSortingEnabled(True)
         # 自动调整列宽以适应内容
         self.resizeColumnsToContents()
-        # 固定第一列（文件名）
+        # 固定前两列（音频/文档文件名）
         header = self.horizontalHeader()
         if header is not None:
             header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
             header.resizeSection(0, 240)
+            header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+            header.resizeSection(1, 240)
 
     def set_filter(self, status_text: str) -> None:
         """
@@ -189,6 +194,14 @@ class ResultTableWidget(QTableWidget):
         if self._report is not None:
             self.set_results(self._report)
 
+    def clear_results(self) -> None:
+        """Clear table and forget current report."""
+        self._report = None
+        self.setSortingEnabled(False)
+        self.clearContents()
+        self.setRowCount(0)
+        self.setSortingEnabled(True)
+
     def _show_context_menu(self, pos) -> None:
         item = self.itemAt(pos)
         if item is None:
@@ -218,14 +231,17 @@ class ResultTableWidget(QTableWidget):
         for comp in result.comparisons:
             comparison_map[comp.field_name] = comp
 
-        # 判断该行是否有任何不一致字段
-        has_mismatch = any(not comp.is_match for comp in result.comparisons)
+        # ---- 第 0-1 列：音频/文档文件名 ----
+        audio_name = result.audio.file_name if result.audio is not None else "-"
+        spec_name = result.spec.file_name if result.spec is not None else "-"
+        audio_name_item = QTableWidgetItem(audio_name)
+        spec_name_item = QTableWidgetItem(spec_name)
+        self._apply_name_item_style(audio_name_item, is_audio=True, has_value=result.audio is not None)
+        self._apply_name_item_style(spec_name_item, is_audio=False, has_value=result.spec is not None)
+        self.setItem(row_idx, 0, audio_name_item)
+        self.setItem(row_idx, 1, spec_name_item)
 
-        # ---- 第 0 列：文件名 ----
-        file_name_item = QTableWidgetItem(result.file_name)
-        self.setItem(row_idx, 0, file_name_item)
-
-        # ---- 第 1-10 列：各字段的实际值和期望值 ----
+        # ---- 第 2-11 列：各字段的实际值和期望值 ----
         for field_name, (actual_col, expected_col) in _FIELD_COLUMN_MAP.items():
             comp = comparison_map.get(field_name)
 
@@ -250,16 +266,11 @@ class ResultTableWidget(QTableWidget):
             self._apply_cell_style(row_idx, actual_col, is_mismatch)
             self._apply_cell_style(row_idx, expected_col, is_mismatch)
 
-        # ---- 第 11 列：校验状态 ----
+        # ---- 第 12 列：校验状态 ----
         status_text = _STATUS_TEXT_MAP.get(result.status, str(result.status.value))
         status_item = QTableWidgetItem(status_text)
         status_item.setData(Qt.ItemDataRole.UserRole, result.status.value)
-        self.setItem(row_idx, 11, status_item)
-
-        # ---- 文件名样式：有不一致时红色字体 ----
-        # FAILED 状态表示存在不一致参数
-        row_has_mismatch = has_mismatch or result.status == ValidationStatus.FAILED
-        self._apply_row_name_style(row_idx, row_has_mismatch)
+        self.setItem(row_idx, 12, status_item)
 
     def _apply_cell_style(self, row: int, col: int, is_mismatch: bool) -> None:
         """
@@ -278,21 +289,20 @@ class ResultTableWidget(QTableWidget):
             # 不一致的单元格设置浅红色背景
             item.setBackground(self._mismatch_bg_color)
 
-    def _apply_row_name_style(self, row: int, has_mismatch: bool) -> None:
-        """
-        设置文件名样式：有不一致时红色字体。
-
-        参数:
-            row: 行索引
-            has_mismatch: 该行是否有不一致字段
-        """
-        item = self.item(row, 0)
-        if item is None:
+    def _apply_name_item_style(
+        self,
+        item: QTableWidgetItem,
+        *,
+        is_audio: bool,
+        has_value: bool,
+    ) -> None:
+        """Set visual style for audio/doc name cells."""
+        if not has_value:
             return
-
-        if has_mismatch:
-            # 有不一致时文件名使用红色字体
-            item.setForeground(self._mismatch_font_color)
+        if is_audio:
+            item.setForeground(_AUDIO_NAME_COLOR)
+        else:
+            item.setForeground(_DOC_NAME_COLOR)
 
     def _format_value(self, value: object) -> str:
         """

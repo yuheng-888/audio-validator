@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
 from src.audio_importer import AudioImporter
 from src.doc_importer import DocImporter
 from src.models import AudioMetadata, ExpectedSpec, ValidationReport
+from src.project_store import ProjectStore
 from src.result_exporter import ResultExporter
 from src.ui.result_table import ResultTableWidget
 from src.ui.styles import DEFAULT_THEME_NAME, get_theme, get_theme_names
@@ -49,6 +50,10 @@ class MainWindow(QMainWindow):
         self._audios: list[AudioMetadata] = []
         # 已导入的期望参数列表
         self._specs: list[ExpectedSpec] = []
+        # 导入来源显示
+        self._audio_source_dirs: list[str] = []
+        self._current_doc_name: str = ""
+        self._doc_display_path: str = ""
         # 校验报告（校验完成后才有值）
         self._report: ValidationReport | None = None
 
@@ -57,7 +62,9 @@ class MainWindow(QMainWindow):
         self._doc_importer = DocImporter()
         self._validation_engine = ValidationEngine()
         self._result_exporter = ResultExporter()
+        self._project_store = ProjectStore()
         self._settings = QSettings()
+        self._project_id = self._init_project_id()
         self._busy = False
         self._active_threads: list[QThread] = []
 
@@ -147,6 +154,23 @@ class MainWindow(QMainWindow):
 
         main_layout.addWidget(summary_panel)
 
+        # ---- 导入来源 + 项目信息 ----
+        source_panel = QWidget()
+        source_panel.setObjectName("sourcePanel")
+        source_layout = QVBoxLayout(source_panel)
+        source_layout.setContentsMargins(14, 10, 14, 10)
+        source_layout.setSpacing(6)
+        self._project_label = QLabel()
+        self._project_label.setObjectName("projectLabel")
+        self._audio_source_label = QLabel()
+        self._audio_source_label.setObjectName("audioSourceLabel")
+        self._doc_source_label = QLabel()
+        self._doc_source_label.setObjectName("docSourceLabel")
+        source_layout.addWidget(self._project_label)
+        source_layout.addWidget(self._audio_source_label)
+        source_layout.addWidget(self._doc_source_label)
+        main_layout.addWidget(source_panel)
+
         # ---- 表格标题 ----
         table_header = QLabel("校验结果")
         table_header.setObjectName("sectionTitle")
@@ -170,7 +194,9 @@ class MainWindow(QMainWindow):
         # ---- 主题初始化 ----
         self._init_theme()
         self._update_summary_cards()
+        self._update_source_labels()
         self._update_empty_state()
+        self._update_button_states()
 
     def _init_toolbar(self) -> None:
         """创建顶部工具栏，包含导入、校验、导出按钮"""
@@ -196,6 +222,16 @@ class MainWindow(QMainWindow):
         self._btn_import_doc.clicked.connect(self.on_import_doc)
         toolbar.addWidget(self._btn_import_doc)
 
+        # "清空音频"按钮
+        self._btn_clear_audio = QPushButton("清空音频")
+        self._btn_clear_audio.clicked.connect(self.on_clear_audio)
+        toolbar.addWidget(self._btn_clear_audio)
+
+        # "清空文档"按钮
+        self._btn_clear_doc = QPushButton("清空文档")
+        self._btn_clear_doc.clicked.connect(self.on_clear_doc)
+        toolbar.addWidget(self._btn_clear_doc)
+
         # 分隔符
         toolbar.addSeparator()
 
@@ -211,6 +247,15 @@ class MainWindow(QMainWindow):
         self._btn_export.setEnabled(False)
         self._btn_export.clicked.connect(self.on_export)
         toolbar.addWidget(self._btn_export)
+
+        # ---- 项目管理 ----
+        toolbar.addSeparator()
+        self._btn_archive_project = QPushButton("归档项目")
+        self._btn_archive_project.clicked.connect(self.on_archive_project)
+        toolbar.addWidget(self._btn_archive_project)
+        self._btn_reset_project = QPushButton("重置项目")
+        self._btn_reset_project.clicked.connect(self.on_reset_project)
+        toolbar.addWidget(self._btn_reset_project)
 
         # ---- 主题选择 ----
         toolbar.addSeparator()
@@ -280,6 +325,85 @@ class MainWindow(QMainWindow):
             return default
         return str(value)
 
+    def _init_project_id(self) -> str:
+        project_id = self._get_setting_str("project/current_id", "").strip()
+        if not project_id:
+            project_id = self._project_store.create_project()
+        else:
+            self._project_store.ensure_project_dir(project_id)
+        self._settings.setValue("project/current_id", project_id)
+        return project_id
+
+    def _format_dir_names(self, paths: list[str]) -> str:
+        if not paths:
+            return "未导入"
+        names: list[str] = []
+        for path in paths:
+            folder_name = Path(path).name.strip()
+            names.append(folder_name or path)
+        unique_names = list(dict.fromkeys(names))
+        if len(unique_names) <= 3:
+            return "、".join(unique_names)
+        head = "、".join(unique_names[:3])
+        return f"{head} 等 {len(unique_names)} 个文件夹"
+
+    def _update_source_labels(self) -> None:
+        self._project_label.setText(f"项目：{self._project_id}")
+        self._project_label.setToolTip(
+            str(self._project_store.get_active_project_dir(self._project_id))
+        )
+
+        audio_text = self._format_dir_names(self._audio_source_dirs)
+        self._audio_source_label.setText(f"音频文件夹：{audio_text}")
+        self._audio_source_label.setToolTip("\n".join(self._audio_source_dirs))
+
+        if self._current_doc_name:
+            self._doc_source_label.setText(f"参数文档：{self._current_doc_name}")
+            self._doc_source_label.setToolTip(self._doc_display_path)
+        else:
+            self._doc_source_label.setText("参数文档：未导入")
+            self._doc_source_label.setToolTip("")
+
+    def _merge_audio_source_dirs(self, dirs: list[str]) -> None:
+        merged = list(self._audio_source_dirs)
+        for dir_path in dirs:
+            if dir_path and dir_path not in merged:
+                merged.append(dir_path)
+        self._audio_source_dirs = merged
+
+    def _save_doc_to_project(self, source_path: str) -> str:
+        return self._project_store.copy_doc_into_project(self._project_id, source_path)
+
+    def _clear_report_data(self) -> None:
+        self._report = None
+        self._result_table.clear_results()
+
+    def _clear_audio_data(self) -> None:
+        self._audios = []
+        self._audio_source_dirs = []
+        self._clear_report_data()
+
+    def _clear_doc_data(self) -> None:
+        self._specs = []
+        self._current_doc_name = ""
+        self._doc_display_path = ""
+        self._clear_report_data()
+
+    def _reset_project_state(self) -> None:
+        self._clear_audio_data()
+        self._clear_doc_data()
+        self._filter_combo.setCurrentIndex(0)
+        self._update_status_labels()
+        self._update_summary_cards()
+        self._update_source_labels()
+        self._update_empty_state()
+        self._update_button_states()
+
+    def _start_new_project(self) -> None:
+        self._project_id = self._project_store.create_project()
+        self._settings.setValue("project/current_id", self._project_id)
+        self._reset_project_state()
+
     # ================================================================
     # 按钮状态管理
     # ================================================================
@@ -289,14 +413,23 @@ class MainWindow(QMainWindow):
         if self._busy:
             self._btn_validate.setEnabled(False)
             self._btn_export.setEnabled(False)
+            self._btn_clear_audio.setEnabled(False)
+            self._btn_clear_doc.setEnabled(False)
+            self._btn_archive_project.setEnabled(False)
+            self._btn_reset_project.setEnabled(False)
             return
         # 同时有音频和期望参数时才能校验
         has_audios = len(self._audios) > 0
         has_specs = len(self._specs) > 0
+        has_project_content = self._project_store.has_project_content(self._project_id)
+        self._btn_clear_audio.setEnabled(has_audios)
+        self._btn_clear_doc.setEnabled(has_specs)
         self._btn_validate.setEnabled(has_audios and has_specs)
 
         # 有校验报告时才能导出
         self._btn_export.setEnabled(self._report is not None)
+        self._btn_archive_project.setEnabled(has_project_content)
+        self._btn_reset_project.setEnabled(True)
 
     def _update_status_labels(self) -> None:
         """更新状态栏的导入计数标签"""
@@ -322,8 +455,12 @@ class MainWindow(QMainWindow):
         self._btn_import_audio.setEnabled(not busy)
         self._btn_import_audio_dir.setEnabled(not busy)
         self._btn_import_doc.setEnabled(not busy)
+        self._btn_clear_audio.setEnabled(not busy)
+        self._btn_clear_doc.setEnabled(not busy)
         self._theme_combo.setEnabled(not busy)
         self._filter_combo.setEnabled(not busy)
+        self._btn_archive_project.setEnabled(not busy)
+        self._btn_reset_project.setEnabled(not busy)
         if not busy:
             self._update_button_states()
         else:
@@ -441,9 +578,14 @@ class MainWindow(QMainWindow):
 
         def on_success(results):
             self._audios.extend(results)
-            self._report = None
+            source_dirs = [
+                os.path.dirname(path) for path in file_paths if os.path.dirname(path)
+            ]
+            self._merge_audio_source_dirs(source_dirs)
+            self._clear_report_data()
             self._update_status_labels()
             self._update_summary_cards()
+            self._update_source_labels()
             self._update_empty_state()
             self._update_button_states()
             first_dir = os.path.dirname(file_paths[0])
@@ -475,9 +617,11 @@ class MainWindow(QMainWindow):
 
         def on_success(results):
             self._audios.extend(results)
-            self._report = None
+            self._merge_audio_source_dirs([dir_path])
+            self._clear_report_data()
             self._update_status_labels()
             self._update_summary_cards()
+            self._update_source_labels()
             self._update_empty_state()
             self._update_button_states()
             self._settings.setValue("paths/audio_dir", dir_path)
@@ -503,13 +647,17 @@ class MainWindow(QMainWindow):
         try:
             # 调用 DocImporter 解析文档
             result = self._doc_importer.import_file(file_path)
+            saved_doc_path = self._save_doc_to_project(file_path)
             # 替换已有的期望参数（每次只保留最新导入的文档）
             self._specs = result.specs
+            self._current_doc_name = os.path.basename(file_path)
+            self._doc_display_path = saved_doc_path
             # 导入新文档后清除旧的校验报告
-            self._report = None
+            self._clear_report_data()
             # 更新界面状态
             self._update_status_labels()
             self._update_summary_cards()
+            self._update_source_labels()
             self._update_empty_state()
             self._update_button_states()
             doc_dir = os.path.dirname(file_path)
@@ -533,6 +681,85 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "导入失败", str(e))
         except Exception as e:
             QMessageBox.critical(self, "导入失败", f"文档导入失败:\n{e}")
+
+    # ================================================================
+    # 清空与项目
+    # ================================================================
+
+    def on_clear_audio(self) -> None:
+        """清空已导入音频，保留文档。"""
+        if not self._audios:
+            return
+        self._clear_audio_data()
+        self._update_status_labels()
+        self._update_summary_cards()
+        self._update_source_labels()
+        self._update_empty_state()
+        self._update_button_states()
+
+    def on_clear_doc(self) -> None:
+        """清空已导入文档，保留音频。"""
+        if not self._specs and not self._current_doc_name:
+            return
+        self._clear_doc_data()
+        self._update_status_labels()
+        self._update_summary_cards()
+        self._update_source_labels()
+        self._update_empty_state()
+        self._update_button_states()
+
+    def on_archive_project(self) -> None:
+        """归档当前项目并创建新项目。"""
+        if not self._project_store.has_project_content(self._project_id):
+            QMessageBox.information(self, "提示", "当前项目没有可归档内容")
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "归档项目",
+            "归档后将自动创建新项目，是否继续？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            archived_path = self._project_store.archive_project(self._project_id)
+            self._start_new_project()
+            QMessageBox.information(
+                self,
+                "归档完成",
+                f"项目已归档到:\n{archived_path}",
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "归档失败", str(e))
+
+    def on_reset_project(self) -> None:
+        """重置当前项目，可选择先归档。"""
+        reply = QMessageBox.question(
+            self,
+            "重置项目",
+            "是否先归档当前项目后再重置？\n选择“否”将直接清空并开始新项目。",
+            QMessageBox.StandardButton.Yes
+            | QMessageBox.StandardButton.No
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply == QMessageBox.StandardButton.Cancel:
+            return
+
+        if (
+            reply == QMessageBox.StandardButton.Yes
+            and self._project_store.has_project_content(self._project_id)
+        ):
+            try:
+                self._project_store.archive_project(self._project_id)
+            except Exception as e:
+                QMessageBox.critical(self, "归档失败", str(e))
+                return
+
+        self._start_new_project()
 
     # ================================================================
     # 校验执行

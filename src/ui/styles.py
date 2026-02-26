@@ -81,8 +81,27 @@ QWidget#filterCard {
     border-radius: 12px;
 }
 
+QWidget#sourcePanel {
+    background: $card_bg;
+    border: 1px solid $border;
+    border-radius: 12px;
+}
+
 QLabel#filterLabel {
     color: $text_secondary;
+}
+
+QLabel#projectLabel {
+    color: $project_label;
+    font-weight: 600;
+}
+
+QLabel#audioSourceLabel {
+    color: $audio_label;
+}
+
+QLabel#docSourceLabel {
+    color: $doc_label;
 }
 
 QLabel#sectionTitle {
@@ -218,6 +237,9 @@ _THEMES: dict[str, ThemeSpec] = {
         stat_card_hover="#eef2ff",
         stat_card_border_hover="#c7d2fe",
         filter_card_bg="#f8fafc",
+        project_label="#334155",
+        audio_label="#1e63d8",
+        doc_label="#00796b",
         table_alt_bg="#f8fafc",
         selection_bg="#c7d2fe",
         table_header_bg="#0f172a",
@@ -244,6 +266,9 @@ _THEMES: dict[str, ThemeSpec] = {
         stat_card_hover="#fdebd3",
         stat_card_border_hover="#f59e0b",
         filter_card_bg="#fff1e6",
+        project_label="#6b3e09",
+        audio_label="#1f4dbf",
+        doc_label="#0f766e",
         table_alt_bg="#fff7ed",
         selection_bg="#fde68a",
         table_header_bg="#7c2d12",
@@ -270,6 +295,9 @@ _THEMES: dict[str, ThemeSpec] = {
         stat_card_hover="#e7e5e4",
         stat_card_border_hover="#94a3b8",
         filter_card_bg="#f1f0ef",
+        project_label="#334155",
+        audio_label="#1d4ed8",
+        doc_label="#0f766e",
         table_alt_bg="#f5f5f4",
         selection_bg="#d1d5db",
         table_header_bg="#1f2937",
