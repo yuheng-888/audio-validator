@@ -72,7 +72,7 @@ if sys.platform == 'darwin':
         icon='assets/icon.icns',
         bundle_identifier='com.audiovalidator.app',
         info_plist={
-            'CFBundleShortVersionString': '0.3.0',
+            'CFBundleShortVersionString': '0.4.0',
             'CFBundleName': 'AudioValidator',
             'CFBundleDisplayName': '音频信息校验工具',
             'NSHighResolutionCapable': True,

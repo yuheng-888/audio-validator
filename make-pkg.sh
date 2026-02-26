@@ -12,7 +12,7 @@ APP_PATH="${APP_PATH:-}"
 DIST_ROOT="dist"
 OUT_DIR="${OUT_DIR:-${DIST_ROOT}}"
 PKG_FINAL="${OUT_DIR}/${APP_NAME}.pkg"
-PKG_VERSION="0.3.0"
+PKG_VERSION="0.4.0"
 PKG_IDENTIFIER="com.audiovalidator.app"
 PAYLOAD_DIR="${OUT_DIR}/pkg-payload"
 SCRIPTS_DIR="${OUT_DIR}/pkg-scripts"
@@ -159,7 +159,7 @@ p { font-size: 14px; margin-bottom: 12px; }
 </head>
 <body>
 <h1>音频信息校验工具</h1>
-<div class="version">版本 0.3.0</div>
+<div class="version">版本 0.4.0</div>
 <p>批量校验音频文件元信息的桌面工具，帮助您快速定位不合规的音频文件。</p>
 <p>功能特性：</p>
 <ul class="features">

@@ -7,12 +7,16 @@
 
 from __future__ import annotations
 
+import json
 import os
+import platform
 import re
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QSettings, QThread
+from PyQt6.QtCore import Qt, QSettings, QThread, QUrl
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -20,6 +24,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -66,6 +71,7 @@ class MainWindow(QMainWindow):
         self._audio_source_dirs: list[str] = []
         self._current_doc_name: str = ""
         self._doc_display_path: str = ""
+        self._project_alias: str = ""
         # 校验报告（校验完成后才有值）
         self._report: ValidationReport | None = None
 
@@ -175,13 +181,28 @@ class MainWindow(QMainWindow):
         source_layout.setSpacing(6)
         self._project_label = QLabel()
         self._project_label.setObjectName("projectLabel")
+        self._project_path_label = QLabel()
+        self._project_path_label.setObjectName("subtitle")
         self._audio_source_label = QLabel()
         self._audio_source_label.setObjectName("audioSourceLabel")
         self._doc_source_label = QLabel()
         self._doc_source_label.setObjectName("docSourceLabel")
         source_layout.addWidget(self._project_label)
+        source_layout.addWidget(self._project_path_label)
         source_layout.addWidget(self._audio_source_label)
         source_layout.addWidget(self._doc_source_label)
+
+        alias_row = QHBoxLayout()
+        alias_row.setContentsMargins(0, 0, 0, 0)
+        alias_row.setSpacing(8)
+        alias_label = QLabel("项目别名")
+        alias_label.setObjectName("filterLabel")
+        self._project_alias_input = QLineEdit()
+        self._project_alias_input.setPlaceholderText("例如：客户A-第二轮")
+        self._project_alias_input.editingFinished.connect(self._on_project_alias_changed)
+        alias_row.addWidget(alias_label)
+        alias_row.addWidget(self._project_alias_input, 1)
+        source_layout.addLayout(alias_row)
 
         name_rule_row = QHBoxLayout()
         name_rule_row.setContentsMargins(0, 0, 0, 0)
@@ -270,6 +291,7 @@ class MainWindow(QMainWindow):
         self._update_empty_state()
         self._refresh_project_selector()
         self._load_project_state(self._project_id, archived=False, show_message=False)
+        self._check_archive_path_health()
         self._update_button_states()
 
     def _init_toolbar(self) -> None:
@@ -330,8 +352,12 @@ class MainWindow(QMainWindow):
         self._btn_reset_project = QPushButton("重置项目")
         self._btn_reset_project.clicked.connect(self.on_reset_project)
         toolbar.addWidget(self._btn_reset_project)
+        self._btn_open_project_dir = QPushButton("打开项目目录")
+        self._btn_open_project_dir.clicked.connect(self.on_open_current_project_dir)
+        toolbar.addWidget(self._btn_open_project_dir)
         self._project_selector = QComboBox()
-        self._project_selector.setMinimumWidth(220)
+        self._project_selector.setMinimumWidth(320)
+        self._project_selector.currentIndexChanged.connect(self._on_project_selector_changed)
         toolbar.addWidget(self._project_selector)
         self._btn_switch_project = QPushButton("切换项目")
         self._btn_switch_project.clicked.connect(self.on_switch_project)
@@ -339,6 +365,12 @@ class MainWindow(QMainWindow):
         self._btn_refresh_projects = QPushButton("刷新项目")
         self._btn_refresh_projects.clicked.connect(self._refresh_project_selector)
         toolbar.addWidget(self._btn_refresh_projects)
+        self._btn_delete_project = QPushButton("删除项目")
+        self._btn_delete_project.clicked.connect(self.on_delete_project)
+        toolbar.addWidget(self._btn_delete_project)
+        self._btn_restore_trash = QPushButton("回收站恢复")
+        self._btn_restore_trash.clicked.connect(self.on_restore_from_trash)
+        toolbar.addWidget(self._btn_restore_trash)
 
         # ---- 主题选择 ----
         toolbar.addSeparator()
@@ -360,6 +392,9 @@ class MainWindow(QMainWindow):
         self._btn_history = QPushButton("校验历史")
         self._btn_history.clicked.connect(self.on_show_history)
         toolbar.addWidget(self._btn_history)
+        self._btn_export_diag = QPushButton("导出诊断包")
+        self._btn_export_diag.clicked.connect(self.on_export_diagnostics)
+        toolbar.addWidget(self._btn_export_diag)
         self._btn_help = QPushButton("使用教程")
         self._btn_help.clicked.connect(self.on_show_help)
         toolbar.addWidget(self._btn_help)
@@ -421,15 +456,53 @@ class MainWindow(QMainWindow):
         return project_id
 
     @staticmethod
-    def _project_ref(scope: str, project_id: str) -> str:
-        return f"{scope}:{project_id}"
+    def _project_ref(scope: str, project_id: str, path: str = "") -> str:
+        payload = {
+            "scope": scope,
+            "project_id": project_id,
+            "path": path,
+        }
+        return json.dumps(payload, ensure_ascii=False)
 
     @staticmethod
-    def _parse_project_ref(value: str) -> tuple[str, str]:
+    def _parse_project_ref(value: str) -> tuple[str, str, str]:
+        try:
+            payload = json.loads(value)
+            if isinstance(payload, dict):
+                scope = str(payload.get("scope", "active"))
+                project_id = str(payload.get("project_id", ""))
+                path = str(payload.get("path", ""))
+                return scope, project_id, path
+        except (TypeError, ValueError):
+            pass
+
         if ":" not in value:
-            return "active", value
+            return "active", value, ""
         scope, project_id = value.split(":", 1)
-        return scope, project_id
+        return scope, project_id, ""
+
+    def _project_display_name(self, project_id: str, alias: str) -> str:
+        alias_text = alias.strip()
+        if alias_text:
+            return f"{alias_text} ({project_id})"
+        return project_id
+
+    def _get_project_alias(
+        self,
+        project_id: str,
+        *,
+        archived: bool,
+        archive_path: str = "",
+    ) -> str:
+        state = self._project_store.load_project_state(
+            project_id,
+            archived=archived,
+            archive_path=archive_path or None,
+        )
+        if not isinstance(state, dict):
+            return ""
+        alias = state.get("project_alias", "")
+        return str(alias).strip()
 
     def _refresh_project_selector(self) -> None:
         current_ref = self._project_selector.currentData()
@@ -437,15 +510,32 @@ class MainWindow(QMainWindow):
 
         self._project_selector.blockSignals(True)
         self._project_selector.clear()
-        for project_id in self._project_store.list_active_projects():
-            ref = self._project_ref("active", project_id)
-            self._project_selector.addItem(f"活动: {project_id}", ref)
-        for project_id in self._project_store.list_archived_projects():
-            ref = self._project_ref("archive", project_id)
-            self._project_selector.addItem(f"归档: {project_id}", ref)
+        for record in self._project_store.list_active_project_records():
+            project_id = str(record["project_id"])
+            project_path = str(record["path"])
+            alias = self._get_project_alias(project_id, archived=False)
+            name = self._project_display_name(project_id, alias)
+            ref = self._project_ref("active", project_id, project_path)
+            self._project_selector.addItem(f"活动: {name}", ref)
+        for record in self._project_store.list_archived_project_records():
+            project_id = str(record["project_id"])
+            project_path = str(record["path"])
+            alias = self._get_project_alias(
+                project_id,
+                archived=True,
+                archive_path=project_path,
+            )
+            name = self._project_display_name(project_id, alias)
+            ref = self._project_ref("archive", project_id, project_path)
+            self._project_selector.addItem(f"归档: {name}", ref)
 
         if self._project_selector.count() == 0:
-            self._project_selector.addItem(f"活动: {self._project_id}", self._project_ref("active", self._project_id))
+            ref = self._project_ref(
+                "active",
+                self._project_id,
+                str(self._project_store.get_active_project_dir(self._project_id)),
+            )
+            self._project_selector.addItem(f"活动: {self._project_id}", ref)
 
         index = self._project_selector.findData(target_ref)
         if index < 0:
@@ -454,6 +544,19 @@ class MainWindow(QMainWindow):
             index = 0
         self._project_selector.setCurrentIndex(index)
         self._project_selector.blockSignals(False)
+        self._on_project_selector_changed(self._project_selector.currentIndex())
+
+    def _on_project_selector_changed(self, _index: int) -> None:
+        ref = self._project_selector.currentData()
+        if not isinstance(ref, str):
+            self._project_selector.setToolTip("")
+            return
+        scope, project_id, selected_path = self._parse_project_ref(ref)
+        if scope == "archive" and selected_path:
+            path = selected_path
+        else:
+            path = str(self._project_store.get_active_project_dir(project_id))
+        self._project_selector.setToolTip(path)
 
     @staticmethod
     def _parse_rule_text(text: str) -> list[str]:
@@ -481,6 +584,25 @@ class MainWindow(QMainWindow):
         self._apply_name_rules()
         self._refresh_match_preview()
         self._save_project_state()
+
+    def _on_project_alias_changed(self) -> None:
+        self._project_alias = self._project_alias_input.text().strip()
+        self._update_source_labels()
+        self._refresh_project_selector()
+        self._save_project_state()
+
+    def _check_archive_path_health(self) -> None:
+        archive_dir = self._get_setting_str("paths/archive_dir", "").strip()
+        if not archive_dir:
+            return
+        archive_path = Path(archive_dir)
+        if archive_path.exists():
+            return
+        QMessageBox.warning(
+            self,
+            "归档路径提示",
+            f"你配置的归档路径不存在：\n{archive_dir}\n\n请在归档时重新选择路径。",
+        )
 
     def _set_default_compare_rules(self) -> None:
         self._duration_tolerance_input.setText(f"{ValidationEngine.DURATION_TOLERANCE:g}")
@@ -578,10 +700,12 @@ class MainWindow(QMainWindow):
         return f"{head} 等 {len(unique_names)} 个文件夹"
 
     def _update_source_labels(self) -> None:
-        self._project_label.setText(f"项目：{self._project_id}")
-        self._project_label.setToolTip(
-            str(self._project_store.get_active_project_dir(self._project_id))
-        )
+        project_path = self._project_store.get_active_project_dir(self._project_id)
+        display_name = self._project_display_name(self._project_id, self._project_alias)
+        self._project_label.setText(f"项目：{display_name}")
+        self._project_label.setToolTip(str(project_path))
+        self._project_path_label.setText(f"项目路径：{project_path}")
+        self._project_path_label.setToolTip(str(project_path))
 
         audio_text = self._format_dir_names(self._audio_source_dirs)
         self._audio_source_label.setText(f"音频文件夹：{audio_text}")
@@ -620,10 +744,12 @@ class MainWindow(QMainWindow):
     def _save_project_state(self) -> None:
         if self._loading_project:
             return
+        self._project_alias = self._project_alias_input.text().strip()
         prefixes, suffixes = self._get_name_rules()
         enabled_fields, tolerance = self._validation_engine.get_compare_rules()
         state = {
             "project_id": self._project_id,
+            "project_alias": self._project_alias,
             "updated_at": datetime.now().isoformat(timespec="seconds"),
             "audio_files": [audio.file_path for audio in self._audios],
             "audio_source_dirs": self._audio_source_dirs,
@@ -645,22 +771,31 @@ class MainWindow(QMainWindow):
         project_id: str,
         *,
         archived: bool,
+        archive_path: str = "",
         show_message: bool = True,
     ) -> None:
         self._loading_project = True
         try:
-            state = self._project_store.load_project_state(project_id, archived=archived)
+            state = self._project_store.load_project_state(
+                project_id,
+                archived=archived,
+                archive_path=archive_path or None,
+            )
             self._audios = []
             self._specs = []
             self._audio_source_dirs = []
             self._current_doc_name = ""
             self._doc_display_path = ""
+            self._project_alias = ""
             self._clear_report_data()
 
             missing_audio_files: list[str] = []
             missing_doc = False
 
             if state is not None:
+                self._project_alias = str(state.get("project_alias", "")).strip()
+                self._project_alias_input.setText(self._project_alias)
+
                 rules = state.get("name_rules", {})
                 prefixes = rules.get("prefixes", []) if isinstance(rules, dict) else []
                 suffixes = rules.get("suffixes", []) if isinstance(rules, dict) else []
@@ -721,6 +856,8 @@ class MainWindow(QMainWindow):
                     else:
                         missing_doc = True
             else:
+                self._project_alias = ""
+                self._project_alias_input.clear()
                 self._name_prefix_input.clear()
                 self._name_suffix_input.clear()
                 self._apply_name_rules()
@@ -778,6 +915,8 @@ class MainWindow(QMainWindow):
 
     def _start_new_project(self) -> None:
         self._project_id = self._project_store.create_project()
+        self._project_alias = ""
+        self._project_alias_input.clear()
         self._settings.setValue("project/current_id", self._project_id)
         self._reset_project_state()
         self._save_project_state()
@@ -796,9 +935,13 @@ class MainWindow(QMainWindow):
             self._btn_clear_doc.setEnabled(False)
             self._btn_archive_project.setEnabled(False)
             self._btn_reset_project.setEnabled(False)
+            self._btn_open_project_dir.setEnabled(False)
             self._btn_switch_project.setEnabled(False)
             self._btn_refresh_projects.setEnabled(False)
+            self._btn_delete_project.setEnabled(False)
+            self._btn_restore_trash.setEnabled(False)
             self._btn_history.setEnabled(False)
+            self._btn_export_diag.setEnabled(False)
             self._btn_apply_suggestions.setEnabled(False)
             self._project_selector.setEnabled(False)
             return
@@ -814,9 +957,13 @@ class MainWindow(QMainWindow):
         self._btn_export.setEnabled(self._report is not None)
         self._btn_archive_project.setEnabled(has_project_content)
         self._btn_reset_project.setEnabled(True)
+        self._btn_open_project_dir.setEnabled(True)
         self._btn_switch_project.setEnabled(True)
         self._btn_refresh_projects.setEnabled(True)
+        self._btn_delete_project.setEnabled(self._project_selector.count() > 0)
+        self._btn_restore_trash.setEnabled(True)
         self._btn_history.setEnabled(True)
+        self._btn_export_diag.setEnabled(True)
         self._btn_apply_suggestions.setEnabled(has_audios and has_specs)
         self._project_selector.setEnabled(True)
 
@@ -846,6 +993,7 @@ class MainWindow(QMainWindow):
         self._btn_import_doc.setEnabled(not busy)
         self._btn_clear_audio.setEnabled(not busy)
         self._btn_clear_doc.setEnabled(not busy)
+        self._project_alias_input.setEnabled(not busy)
         self._name_prefix_input.setEnabled(not busy)
         self._name_suffix_input.setEnabled(not busy)
         self._duration_tolerance_input.setEnabled(not busy)
@@ -855,9 +1003,13 @@ class MainWindow(QMainWindow):
         self._filter_combo.setEnabled(not busy)
         self._btn_archive_project.setEnabled(not busy)
         self._btn_reset_project.setEnabled(not busy)
+        self._btn_open_project_dir.setEnabled(not busy)
         self._btn_switch_project.setEnabled(not busy)
         self._btn_refresh_projects.setEnabled(not busy)
+        self._btn_delete_project.setEnabled(not busy)
+        self._btn_restore_trash.setEnabled(not busy)
         self._btn_history.setEnabled(not busy)
+        self._btn_export_diag.setEnabled(not busy)
         self._btn_apply_suggestions.setEnabled(not busy)
         self._project_selector.setEnabled(not busy)
         if not busy:
@@ -1145,8 +1297,15 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
+        archive_root = self._choose_archive_root()
+        if archive_root is None:
+            return
+
         try:
-            archived_path = self._project_store.archive_project(self._project_id)
+            archived_path = self._project_store.archive_project(
+                self._project_id,
+                archive_root=archive_root,
+            )
             self._start_new_project()
             QMessageBox.information(
                 self,
@@ -1174,20 +1333,41 @@ class MainWindow(QMainWindow):
             reply == QMessageBox.StandardButton.Yes
             and self._project_store.has_project_content(self._project_id)
         ):
+            archive_root = self._choose_archive_root()
+            if archive_root is None:
+                return
             try:
-                self._project_store.archive_project(self._project_id)
+                self._project_store.archive_project(
+                    self._project_id,
+                    archive_root=archive_root,
+                )
             except Exception as e:
                 QMessageBox.critical(self, "归档失败", str(e))
                 return
 
         self._start_new_project()
 
+    def _choose_archive_root(self) -> str | None:
+        default_dir = self._get_setting_str(
+            "paths/archive_dir",
+            str(self._project_store.archive_root),
+        )
+        selected_dir = QFileDialog.getExistingDirectory(
+            self,
+            "选择归档目录",
+            default_dir,
+        )
+        if not selected_dir:
+            return None
+        self._settings.setValue("paths/archive_dir", selected_dir)
+        return selected_dir
+
     def on_switch_project(self) -> None:
         """切换到选中的活动项目或恢复归档项目。"""
         ref = self._project_selector.currentData()
         if not isinstance(ref, str):
             return
-        scope, selected_project_id = self._parse_project_ref(ref)
+        scope, selected_project_id, selected_path = self._parse_project_ref(ref)
         if scope == "active" and selected_project_id == self._project_id:
             return
 
@@ -1204,7 +1384,10 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.StandardButton.Yes:
                 return
             try:
-                restored_project_id = self._project_store.restore_project(selected_project_id)
+                restored_project_id = self._project_store.restore_project(
+                    selected_project_id,
+                    archive_path=selected_path or None,
+                )
             except Exception as e:
                 QMessageBox.critical(self, "恢复失败", str(e))
                 return
@@ -1215,6 +1398,105 @@ class MainWindow(QMainWindow):
         self._settings.setValue("project/current_id", self._project_id)
         self._load_project_state(self._project_id, archived=False)
         self._refresh_project_selector()
+
+    def on_open_current_project_dir(self) -> None:
+        """Open selected project folder in Finder."""
+        path = self._project_store.get_active_project_dir(self._project_id)
+        ref = self._project_selector.currentData()
+        if isinstance(ref, str):
+            scope, selected_project_id, selected_path = self._parse_project_ref(ref)
+            if scope == "archive" and selected_path:
+                path = Path(selected_path)
+            elif scope == "active":
+                path = self._project_store.get_active_project_dir(selected_project_id)
+        path.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def on_delete_project(self) -> None:
+        """Move selected active/archive project into local trash."""
+        ref = self._project_selector.currentData()
+        if not isinstance(ref, str):
+            return
+        scope, project_id, project_path = self._parse_project_ref(ref)
+        if scope not in ("active", "archive"):
+            QMessageBox.warning(self, "删除失败", "仅支持删除活动或归档项目")
+            return
+
+        if scope == "active" and project_id == self._project_id:
+            tip = f"将把当前项目移入回收站：{project_id}\n并自动创建新项目，是否继续？"
+        else:
+            tip = f"将把项目移入回收站：{project_id}\n是否继续？"
+        reply = QMessageBox.question(
+            self,
+            "删除项目",
+            tip,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            trashed = self._project_store.trash_project(
+                project_id,
+                scope=scope,
+                archive_path=project_path or None,
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "删除失败", str(e))
+            return
+
+        if scope == "active" and project_id == self._project_id:
+            self._start_new_project()
+        else:
+            self._refresh_project_selector()
+            self._update_button_states()
+        QMessageBox.information(
+            self,
+            "已移入回收站",
+            f"项目已移入回收站（ID: {trashed.get('trash_id', '-')})",
+        )
+
+    def on_restore_from_trash(self) -> None:
+        """Restore one project from local trash."""
+        items = self._project_store.list_trash_items()
+        if not items:
+            QMessageBox.information(self, "回收站", "回收站为空")
+            return
+
+        options: list[str] = []
+        option_to_id: dict[str, str] = {}
+        for item in items:
+            option = (
+                f"{item.get('trash_id')} | {item.get('project_id')} | "
+                f"{item.get('scope')} | {item.get('deleted_at')}"
+            )
+            options.append(option)
+            option_to_id[option] = str(item.get("trash_id"))
+
+        selected, ok = QInputDialog.getItem(
+            self,
+            "回收站恢复",
+            "选择要恢复的项目：",
+            options,
+            0,
+            False,
+        )
+        if not ok or not selected:
+            return
+
+        trash_id = option_to_id.get(selected, "")
+        if not trash_id:
+            return
+        try:
+            restored_path = self._project_store.restore_trash_item(trash_id)
+        except Exception as e:
+            QMessageBox.critical(self, "恢复失败", str(e))
+            return
+
+        self._refresh_project_selector()
+        self._update_button_states()
+        QMessageBox.information(self, "恢复完成", f"项目已恢复到：\n{restored_path}")
 
     # ================================================================
     # 校验执行
@@ -1310,6 +1592,7 @@ class MainWindow(QMainWindow):
         return {
             "run_at": datetime.now().isoformat(timespec="seconds"),
             "project_id": self._project_id,
+            "project_alias": self._project_alias_input.text().strip(),
             "audio_count": len(self._audios),
             "spec_count": len(self._specs),
             "doc_name": self._current_doc_name,
@@ -1336,42 +1619,136 @@ class MainWindow(QMainWindow):
         self._project_store.append_validation_history(self._project_id, snapshot)
 
     def on_show_history(self) -> None:
-        """Show latest validation snapshots for current project."""
-        history = self._project_store.load_validation_history(self._project_id, limit=10)
-        if not history:
-            QMessageBox.information(self, "校验历史", "当前项目还没有校验历史。")
+        """Show validation history with project filter and keyword search."""
+        records = (
+            self._project_store.list_active_project_records()
+            + self._project_store.list_archived_project_records()
+        )
+        project_ids = sorted({str(record["project_id"]) for record in records})
+        project_options = ["全部项目"] + project_ids
+        default_index = 0
+        if self._project_id in project_ids:
+            default_index = project_options.index(self._project_id)
+
+        selected_project, ok = QInputDialog.getItem(
+            self,
+            "校验历史筛选",
+            "选择项目：",
+            project_options,
+            default_index,
+            False,
+        )
+        if not ok:
+            return
+
+        keyword, ok = QInputDialog.getText(
+            self,
+            "校验历史搜索",
+            "输入关键字（可空，支持项目名/文档名/时间）：",
+            text="",
+        )
+        if not ok:
+            return
+
+        project_filter = None if selected_project == "全部项目" else selected_project
+        rows = self._project_store.list_all_history_entries(
+            project_filter=project_filter,
+            search_text=keyword.strip(),
+            limit_per_project=30,
+        )
+        if not rows:
+            QMessageBox.information(self, "校验历史", "没有匹配的历史记录。")
             return
 
         lines: list[str] = []
-        for index, entry in enumerate(history):
-            run_at = str(entry.get("run_at", "-"))
+        for index, row in enumerate(rows[:80]):
+            entry = row.get("entry", {})
+            if not isinstance(entry, dict):
+                continue
             summary = entry.get("summary", {})
             if not isinstance(summary, dict):
                 summary = {}
+            run_at = str(entry.get("run_at", "-"))
+            project_id = str(row.get("project_id", "-"))
+            scope = str(row.get("scope", "-"))
+            doc_name = str(entry.get("doc_name", "-"))
+            passed = int(summary.get("passed", 0) or 0)
             failed = int(summary.get("failed", 0) or 0)
             unmatched = int(summary.get("unmatched", 0) or 0)
             missing = int(summary.get("missing", 0) or 0)
-            read_error = int(summary.get("read_error", 0) or 0)
-            passed = int(summary.get("passed", 0) or 0)
-            total = int(summary.get("total", 0) or 0)
             line = (
-                f"{index + 1}. {run_at} | 总计 {total} | 通过 {passed} | "
-                f"失败 {failed} | 未匹配 {unmatched} | 缺失 {missing} | 读取失败 {read_error}"
+                f"{index + 1}. [{scope}] {project_id} | {run_at} | 文档 {doc_name} | "
+                f"通过 {passed}, 失败 {failed}, 未匹配 {unmatched}, 缺失 {missing}"
             )
-            if index + 1 < len(history):
-                prev_summary = history[index + 1].get("summary", {})
-                if isinstance(prev_summary, dict):
-                    delta_failed = failed - int(prev_summary.get("failed", 0) or 0)
-                    delta_unmatched = unmatched - int(prev_summary.get("unmatched", 0) or 0)
-                    delta_missing = missing - int(prev_summary.get("missing", 0) or 0)
-                    if delta_failed or delta_unmatched or delta_missing:
-                        line = (
-                            f"{line} | 变化: 失败 {delta_failed:+d}, "
-                            f"未匹配 {delta_unmatched:+d}, 缺失 {delta_missing:+d}"
-                        )
             lines.append(line)
 
-        QMessageBox.information(self, "校验历史（最近10次）", "\n".join(lines))
+        QMessageBox.information(self, "校验历史", "\n".join(lines))
+
+    def on_export_diagnostics(self) -> None:
+        """Export diagnostics zip for troubleshooting."""
+        export_dir = self._get_setting_str("paths/export_dir", "")
+        default_name = f"AudioValidator_diagnostics_{self._project_id}.zip"
+        if export_dir:
+            default_name = os.path.join(export_dir, default_name)
+        output_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出诊断包",
+            default_name,
+            "Zip 文件 (*.zip)",
+        )
+        if not output_path:
+            return
+        if not output_path.lower().endswith(".zip"):
+            output_path = f"{output_path}.zip"
+
+        enabled_fields, tolerance = self._validation_engine.get_compare_rules()
+        diagnostics = {
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+            "platform": platform.platform(),
+            "project_id": self._project_id,
+            "project_alias": self._project_alias_input.text().strip(),
+            "project_path": str(self._project_store.get_active_project_dir(self._project_id)),
+            "archive_dir_config": self._get_setting_str("paths/archive_dir", ""),
+            "audio_count": len(self._audios),
+            "spec_count": len(self._specs),
+            "doc_name": self._current_doc_name,
+            "name_rules": {
+                "prefixes": self._get_name_rules()[0],
+                "suffixes": self._get_name_rules()[1],
+            },
+            "compare_rules": {
+                "enabled_fields": enabled_fields,
+                "duration_tolerance": tolerance,
+            },
+        }
+
+        try:
+            with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(
+                    "diagnostics.json",
+                    json.dumps(diagnostics, ensure_ascii=False, indent=2),
+                )
+                current_state = self._project_store.load_project_state(self._project_id) or {}
+                archive.writestr(
+                    "current_project_state.json",
+                    json.dumps(current_state, ensure_ascii=False, indent=2),
+                )
+                current_history = self._project_store.load_validation_history(
+                    self._project_id,
+                    limit=100,
+                )
+                archive.writestr(
+                    "current_project_history.json",
+                    json.dumps(current_history, ensure_ascii=False, indent=2),
+                )
+                all_history = self._project_store.list_all_history_entries(limit_per_project=10)
+                archive.writestr(
+                    "all_project_history_index.json",
+                    json.dumps(all_history, ensure_ascii=False, indent=2),
+                )
+            QMessageBox.information(self, "导出成功", f"诊断包已导出到：\n{output_path}")
+        except Exception as e:
+            QMessageBox.critical(self, "导出失败", f"诊断包导出失败：\n{e}")
 
     def on_show_help(self) -> None:
         """显示使用教程对话框"""
