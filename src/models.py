@@ -120,6 +120,26 @@ class ValidationReport:
 
 
 # ============================================================
+# 名称匹配预览
+# ============================================================
+
+@dataclass
+class NameMatchPreview:
+    """导入后名称匹配预览与规则建议。"""
+
+    audio_count: int
+    spec_count: int
+    matched_count: int
+    unmatched_audio_count: int
+    missing_spec_count: int
+    match_rate: float
+    unmatched_audio_names: list[str] = field(default_factory=list)
+    missing_spec_names: list[str] = field(default_factory=list)
+    suggested_prefixes: list[str] = field(default_factory=list)
+    suggested_suffixes: list[str] = field(default_factory=list)
+
+
+# ============================================================
 # 跳过行信息
 # ============================================================
 

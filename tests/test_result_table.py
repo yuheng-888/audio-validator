@@ -173,6 +173,13 @@ class TestSetResults:
         assert actual_item.background().color() == QColor(255, 236, 236)
         assert expected_item.background().color() == QColor(255, 236, 236)
 
+    def test_unmatched_audio_name_uses_mismatch_font_color(self) -> None:
+        widget = ResultTableWidget()
+        widget.set_results(_make_report(_make_unmatched_result()))
+        audio_name_item = widget.item(0, 0)
+        assert audio_name_item is not None
+        assert audio_name_item.foreground().color() == QColor(185, 28, 28)
+
 
 class TestFilter:
     def test_filter_read_error(self) -> None:
@@ -188,4 +195,3 @@ class TestFilter:
         assert widget.isRowHidden(0)
         assert not widget.isRowHidden(1)
         assert widget.isRowHidden(2)
-

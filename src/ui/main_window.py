@@ -8,16 +8,20 @@
 from __future__ import annotations
 
 import os
+import re
+from datetime import datetime
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QSettings, QThread
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QProgressDialog,
@@ -42,6 +46,14 @@ from src.validation_engine import ValidationEngine
 class MainWindow(QMainWindow):
     """音频信息校验工具主窗口"""
 
+    _COMPARE_FIELD_ITEMS: list[tuple[str, str]] = [
+        ("sample_rate", "采样率"),
+        ("bit_depth", "位深度"),
+        ("audio_format", "音频格式"),
+        ("channels", "声道数"),
+        ("duration", "时长"),
+    ]
+
     def __init__(self) -> None:
         super().__init__()
 
@@ -65,6 +77,7 @@ class MainWindow(QMainWindow):
         self._project_store = ProjectStore()
         self._settings = QSettings()
         self._project_id = self._init_project_id()
+        self._loading_project = False
         self._busy = False
         self._active_threads: list[QThread] = []
 
@@ -169,6 +182,61 @@ class MainWindow(QMainWindow):
         source_layout.addWidget(self._project_label)
         source_layout.addWidget(self._audio_source_label)
         source_layout.addWidget(self._doc_source_label)
+
+        name_rule_row = QHBoxLayout()
+        name_rule_row.setContentsMargins(0, 0, 0, 0)
+        name_rule_row.setSpacing(8)
+        prefix_label = QLabel("去前缀")
+        prefix_label.setObjectName("filterLabel")
+        self._name_prefix_input = QLineEdit()
+        self._name_prefix_input.setPlaceholderText("例如：bgm_,mix_")
+        self._name_prefix_input.editingFinished.connect(self._on_name_rules_changed)
+        suffix_label = QLabel("去后缀")
+        suffix_label.setObjectName("filterLabel")
+        self._name_suffix_input = QLineEdit()
+        self._name_suffix_input.setPlaceholderText("例如：_final,_master")
+        self._name_suffix_input.editingFinished.connect(self._on_name_rules_changed)
+        name_rule_row.addWidget(prefix_label)
+        name_rule_row.addWidget(self._name_prefix_input, 1)
+        name_rule_row.addWidget(suffix_label)
+        name_rule_row.addWidget(self._name_suffix_input, 1)
+        source_layout.addLayout(name_rule_row)
+
+        compare_rule_row = QHBoxLayout()
+        compare_rule_row.setContentsMargins(0, 0, 0, 0)
+        compare_rule_row.setSpacing(8)
+        tolerance_label = QLabel("时长容差(秒)")
+        tolerance_label.setObjectName("filterLabel")
+        self._duration_tolerance_input = QLineEdit()
+        self._duration_tolerance_input.setPlaceholderText("1.0")
+        self._duration_tolerance_input.setMaximumWidth(100)
+        self._duration_tolerance_input.editingFinished.connect(self._on_compare_rules_changed)
+        compare_rule_row.addWidget(tolerance_label)
+        compare_rule_row.addWidget(self._duration_tolerance_input)
+
+        field_label = QLabel("校验字段")
+        field_label.setObjectName("filterLabel")
+        compare_rule_row.addWidget(field_label)
+        self._field_checkboxes: dict[str, QCheckBox] = {}
+        for field_name, field_text in self._COMPARE_FIELD_ITEMS:
+            checkbox = QCheckBox(field_text)
+            checkbox.setChecked(True)
+            checkbox.stateChanged.connect(self._on_compare_rules_changed)
+            self._field_checkboxes[field_name] = checkbox
+            compare_rule_row.addWidget(checkbox)
+        compare_rule_row.addStretch(1)
+        source_layout.addLayout(compare_rule_row)
+
+        preview_row = QHBoxLayout()
+        preview_row.setContentsMargins(0, 0, 0, 0)
+        preview_row.setSpacing(8)
+        self._match_preview_label = QLabel("预匹配：请先导入音频与参数文档。")
+        self._match_preview_label.setObjectName("subtitle")
+        self._btn_apply_suggestions = QPushButton("应用匹配建议")
+        self._btn_apply_suggestions.clicked.connect(self.on_apply_match_suggestions)
+        preview_row.addWidget(self._match_preview_label, 1)
+        preview_row.addWidget(self._btn_apply_suggestions)
+        source_layout.addLayout(preview_row)
         main_layout.addWidget(source_panel)
 
         # ---- 表格标题 ----
@@ -193,9 +261,15 @@ class MainWindow(QMainWindow):
 
         # ---- 主题初始化 ----
         self._init_theme()
+        self._set_default_compare_rules()
+        self._apply_name_rules()
+        self._apply_compare_rules(show_error=False)
         self._update_summary_cards()
         self._update_source_labels()
+        self._refresh_match_preview()
         self._update_empty_state()
+        self._refresh_project_selector()
+        self._load_project_state(self._project_id, archived=False, show_message=False)
         self._update_button_states()
 
     def _init_toolbar(self) -> None:
@@ -256,6 +330,15 @@ class MainWindow(QMainWindow):
         self._btn_reset_project = QPushButton("重置项目")
         self._btn_reset_project.clicked.connect(self.on_reset_project)
         toolbar.addWidget(self._btn_reset_project)
+        self._project_selector = QComboBox()
+        self._project_selector.setMinimumWidth(220)
+        toolbar.addWidget(self._project_selector)
+        self._btn_switch_project = QPushButton("切换项目")
+        self._btn_switch_project.clicked.connect(self.on_switch_project)
+        toolbar.addWidget(self._btn_switch_project)
+        self._btn_refresh_projects = QPushButton("刷新项目")
+        self._btn_refresh_projects.clicked.connect(self._refresh_project_selector)
+        toolbar.addWidget(self._btn_refresh_projects)
 
         # ---- 主题选择 ----
         toolbar.addSeparator()
@@ -274,6 +357,9 @@ class MainWindow(QMainWindow):
 
         # ---- 使用教程 ----
         toolbar.addSeparator()
+        self._btn_history = QPushButton("校验历史")
+        self._btn_history.clicked.connect(self.on_show_history)
+        toolbar.addWidget(self._btn_history)
         self._btn_help = QPushButton("使用教程")
         self._btn_help.clicked.connect(self.on_show_help)
         toolbar.addWidget(self._btn_help)
@@ -334,6 +420,150 @@ class MainWindow(QMainWindow):
         self._settings.setValue("project/current_id", project_id)
         return project_id
 
+    @staticmethod
+    def _project_ref(scope: str, project_id: str) -> str:
+        return f"{scope}:{project_id}"
+
+    @staticmethod
+    def _parse_project_ref(value: str) -> tuple[str, str]:
+        if ":" not in value:
+            return "active", value
+        scope, project_id = value.split(":", 1)
+        return scope, project_id
+
+    def _refresh_project_selector(self) -> None:
+        current_ref = self._project_selector.currentData()
+        target_ref = current_ref or self._project_ref("active", self._project_id)
+
+        self._project_selector.blockSignals(True)
+        self._project_selector.clear()
+        for project_id in self._project_store.list_active_projects():
+            ref = self._project_ref("active", project_id)
+            self._project_selector.addItem(f"活动: {project_id}", ref)
+        for project_id in self._project_store.list_archived_projects():
+            ref = self._project_ref("archive", project_id)
+            self._project_selector.addItem(f"归档: {project_id}", ref)
+
+        if self._project_selector.count() == 0:
+            self._project_selector.addItem(f"活动: {self._project_id}", self._project_ref("active", self._project_id))
+
+        index = self._project_selector.findData(target_ref)
+        if index < 0:
+            index = self._project_selector.findData(self._project_ref("active", self._project_id))
+        if index < 0:
+            index = 0
+        self._project_selector.setCurrentIndex(index)
+        self._project_selector.blockSignals(False)
+
+    @staticmethod
+    def _parse_rule_text(text: str) -> list[str]:
+        if not text.strip():
+            return []
+        parts = re.split(r"[,，;；\n]", text)
+        values: list[str] = []
+        for part in parts:
+            value = part.strip().lower()
+            if value:
+                values.append(value)
+        # 去重但保留顺序
+        return list(dict.fromkeys(values))
+
+    def _get_name_rules(self) -> tuple[list[str], list[str]]:
+        prefixes = self._parse_rule_text(self._name_prefix_input.text())
+        suffixes = self._parse_rule_text(self._name_suffix_input.text())
+        return prefixes, suffixes
+
+    def _apply_name_rules(self) -> None:
+        prefixes, suffixes = self._get_name_rules()
+        self._validation_engine.set_name_rules(prefixes=prefixes, suffixes=suffixes)
+
+    def _on_name_rules_changed(self) -> None:
+        self._apply_name_rules()
+        self._refresh_match_preview()
+        self._save_project_state()
+
+    def _set_default_compare_rules(self) -> None:
+        self._duration_tolerance_input.setText(f"{ValidationEngine.DURATION_TOLERANCE:g}")
+        for checkbox in self._field_checkboxes.values():
+            checkbox.setChecked(True)
+
+    def _get_enabled_compare_fields(self) -> list[str]:
+        enabled_fields: list[str] = []
+        for field_name, _field_text in self._COMPARE_FIELD_ITEMS:
+            checkbox = self._field_checkboxes.get(field_name)
+            if checkbox is not None and checkbox.isChecked():
+                enabled_fields.append(field_name)
+        return enabled_fields
+
+    def _apply_compare_rules(self, *, show_error: bool = False) -> bool:
+        text = self._duration_tolerance_input.text().strip()
+        if not text:
+            tolerance = ValidationEngine.DURATION_TOLERANCE
+        else:
+            try:
+                tolerance = float(text)
+            except ValueError:
+                if show_error:
+                    QMessageBox.warning(self, "规则配置错误", "时长容差必须是数字")
+                self._duration_tolerance_input.setFocus()
+                return False
+        if tolerance < 0:
+            if show_error:
+                QMessageBox.warning(self, "规则配置错误", "时长容差不能小于 0")
+            self._duration_tolerance_input.setFocus()
+            return False
+
+        enabled_fields = self._get_enabled_compare_fields()
+        self._validation_engine.set_compare_rules(
+            enabled_fields=enabled_fields,
+            duration_tolerance=tolerance,
+        )
+        self._duration_tolerance_input.setText(f"{tolerance:g}")
+        return True
+
+    def _on_compare_rules_changed(self) -> None:
+        if not self._apply_compare_rules(show_error=True):
+            return
+        self._save_project_state()
+
+    def _refresh_match_preview(self) -> None:
+        if not self._audios and not self._specs:
+            self._match_preview_label.setText("预匹配：请先导入音频与参数文档。")
+            self._match_preview_label.setToolTip("")
+            return
+        if not self._audios:
+            self._match_preview_label.setText("预匹配：请先导入音频。")
+            self._match_preview_label.setToolTip("")
+            return
+        if not self._specs:
+            self._match_preview_label.setText("预匹配：请先导入参数文档。")
+            self._match_preview_label.setToolTip("")
+            return
+
+        preview = self._validation_engine.preview_matching(self._audios, self._specs)
+        summary_text = (
+            f"预匹配：匹配 {preview.matched_count}/{preview.audio_count} "
+            f"({preview.match_rate * 100:.1f}%)，未匹配音频 {preview.unmatched_audio_count}，"
+            f"文档缺失 {preview.missing_spec_count}"
+        )
+        suggestions: list[str] = []
+        if preview.suggested_prefixes:
+            suggestions.append(f"建议去前缀: {', '.join(preview.suggested_prefixes)}")
+        if preview.suggested_suffixes:
+            suggestions.append(f"建议去后缀: {', '.join(preview.suggested_suffixes)}")
+        if suggestions:
+            summary_text = f"{summary_text}；{'；'.join(suggestions)}"
+        self._match_preview_label.setText(summary_text)
+
+        tooltip_lines: list[str] = []
+        if preview.unmatched_audio_names:
+            examples = "、".join(preview.unmatched_audio_names[:3])
+            tooltip_lines.append(f"未匹配音频示例：{examples}")
+        if preview.missing_spec_names:
+            examples = "、".join(preview.missing_spec_names[:3])
+            tooltip_lines.append(f"文档缺失示例：{examples}")
+        self._match_preview_label.setToolTip("\n".join(tooltip_lines))
+
     def _format_dir_names(self, paths: list[str]) -> str:
         if not paths:
             return "未导入"
@@ -371,6 +601,152 @@ class MainWindow(QMainWindow):
                 merged.append(dir_path)
         self._audio_source_dirs = merged
 
+    def _merge_audio_results(self, new_audios: list[AudioMetadata]) -> tuple[int, int]:
+        """Merge audio records by file path. Return (added, updated)."""
+        added = 0
+        updated = 0
+        index_by_path = {audio.file_path: idx for idx, audio in enumerate(self._audios)}
+        for audio in new_audios:
+            idx = index_by_path.get(audio.file_path)
+            if idx is None:
+                self._audios.append(audio)
+                index_by_path[audio.file_path] = len(self._audios) - 1
+                added += 1
+            else:
+                self._audios[idx] = audio
+                updated += 1
+        return added, updated
+
+    def _save_project_state(self) -> None:
+        if self._loading_project:
+            return
+        prefixes, suffixes = self._get_name_rules()
+        enabled_fields, tolerance = self._validation_engine.get_compare_rules()
+        state = {
+            "project_id": self._project_id,
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+            "audio_files": [audio.file_path for audio in self._audios],
+            "audio_source_dirs": self._audio_source_dirs,
+            "doc_path": self._doc_display_path,
+            "doc_name": self._current_doc_name,
+            "name_rules": {
+                "prefixes": prefixes,
+                "suffixes": suffixes,
+            },
+            "compare_rules": {
+                "enabled_fields": enabled_fields,
+                "duration_tolerance": tolerance,
+            },
+        }
+        self._project_store.save_project_state(self._project_id, state)
+
+    def _load_project_state(
+        self,
+        project_id: str,
+        *,
+        archived: bool,
+        show_message: bool = True,
+    ) -> None:
+        self._loading_project = True
+        try:
+            state = self._project_store.load_project_state(project_id, archived=archived)
+            self._audios = []
+            self._specs = []
+            self._audio_source_dirs = []
+            self._current_doc_name = ""
+            self._doc_display_path = ""
+            self._clear_report_data()
+
+            missing_audio_files: list[str] = []
+            missing_doc = False
+
+            if state is not None:
+                rules = state.get("name_rules", {})
+                prefixes = rules.get("prefixes", []) if isinstance(rules, dict) else []
+                suffixes = rules.get("suffixes", []) if isinstance(rules, dict) else []
+                self._name_prefix_input.setText(",".join(prefixes))
+                self._name_suffix_input.setText(",".join(suffixes))
+                self._apply_name_rules()
+
+                compare_rules = state.get("compare_rules", {})
+                enabled_fields = (
+                    compare_rules.get("enabled_fields", [])
+                    if isinstance(compare_rules, dict)
+                    else []
+                )
+                tolerance = (
+                    compare_rules.get(
+                        "duration_tolerance",
+                        ValidationEngine.DURATION_TOLERANCE,
+                    )
+                    if isinstance(compare_rules, dict)
+                    else ValidationEngine.DURATION_TOLERANCE
+                )
+                try:
+                    tolerance_value = float(tolerance)
+                except (TypeError, ValueError):
+                    tolerance_value = ValidationEngine.DURATION_TOLERANCE
+                self._duration_tolerance_input.setText(f"{tolerance_value:g}")
+                enabled_set = {str(item) for item in enabled_fields}
+                if not enabled_set:
+                    enabled_set = {field for field, _ in self._COMPARE_FIELD_ITEMS}
+                for field_name, checkbox in self._field_checkboxes.items():
+                    checkbox.setChecked(field_name in enabled_set)
+                self._apply_compare_rules(show_error=False)
+
+                source_dirs = state.get("audio_source_dirs", [])
+                if isinstance(source_dirs, list):
+                    self._audio_source_dirs = [str(item) for item in source_dirs if str(item)]
+
+                audio_files_raw = state.get("audio_files", [])
+                audio_files: list[str] = []
+                if isinstance(audio_files_raw, list):
+                    for path in audio_files_raw:
+                        path_text = str(path)
+                        if os.path.exists(path_text):
+                            audio_files.append(path_text)
+                        else:
+                            missing_audio_files.append(path_text)
+                if audio_files:
+                    self._audios = self._audio_importer.import_files(audio_files)
+
+                doc_path = str(state.get("doc_path", "")).strip()
+                if doc_path:
+                    if os.path.exists(doc_path):
+                        doc_result = self._doc_importer.import_file(doc_path)
+                        self._specs = doc_result.specs
+                        self._doc_display_path = doc_path
+                        doc_name = str(state.get("doc_name", "")).strip()
+                        self._current_doc_name = doc_name or Path(doc_path).name
+                    else:
+                        missing_doc = True
+            else:
+                self._name_prefix_input.clear()
+                self._name_suffix_input.clear()
+                self._apply_name_rules()
+                self._set_default_compare_rules()
+                self._apply_compare_rules(show_error=False)
+
+            self._filter_combo.setCurrentIndex(0)
+            self._update_status_labels()
+            self._update_summary_cards()
+            self._update_source_labels()
+            self._refresh_match_preview()
+            self._update_empty_state()
+            self._update_button_states()
+
+            if show_message and (missing_audio_files or missing_doc):
+                lines: list[str] = []
+                if missing_audio_files:
+                    lines.append(f"音频缺失 {len(missing_audio_files)} 个")
+                if missing_doc:
+                    lines.append("参数文档不存在")
+                QMessageBox.warning(self, "项目加载提示", "，".join(lines))
+        except Exception as e:
+            QMessageBox.critical(self, "项目加载失败", str(e))
+        finally:
+            self._loading_project = False
+
     def _save_doc_to_project(self, source_path: str) -> str:
         return self._project_store.copy_doc_into_project(self._project_id, source_path)
 
@@ -396,6 +772,7 @@ class MainWindow(QMainWindow):
         self._update_status_labels()
         self._update_summary_cards()
         self._update_source_labels()
+        self._refresh_match_preview()
         self._update_empty_state()
         self._update_button_states()
 
@@ -403,6 +780,8 @@ class MainWindow(QMainWindow):
         self._project_id = self._project_store.create_project()
         self._settings.setValue("project/current_id", self._project_id)
         self._reset_project_state()
+        self._save_project_state()
+        self._refresh_project_selector()
 
     # ================================================================
     # 按钮状态管理
@@ -417,6 +796,11 @@ class MainWindow(QMainWindow):
             self._btn_clear_doc.setEnabled(False)
             self._btn_archive_project.setEnabled(False)
             self._btn_reset_project.setEnabled(False)
+            self._btn_switch_project.setEnabled(False)
+            self._btn_refresh_projects.setEnabled(False)
+            self._btn_history.setEnabled(False)
+            self._btn_apply_suggestions.setEnabled(False)
+            self._project_selector.setEnabled(False)
             return
         # 同时有音频和期望参数时才能校验
         has_audios = len(self._audios) > 0
@@ -430,6 +814,11 @@ class MainWindow(QMainWindow):
         self._btn_export.setEnabled(self._report is not None)
         self._btn_archive_project.setEnabled(has_project_content)
         self._btn_reset_project.setEnabled(True)
+        self._btn_switch_project.setEnabled(True)
+        self._btn_refresh_projects.setEnabled(True)
+        self._btn_history.setEnabled(True)
+        self._btn_apply_suggestions.setEnabled(has_audios and has_specs)
+        self._project_selector.setEnabled(True)
 
     def _update_status_labels(self) -> None:
         """更新状态栏的导入计数标签"""
@@ -457,10 +846,20 @@ class MainWindow(QMainWindow):
         self._btn_import_doc.setEnabled(not busy)
         self._btn_clear_audio.setEnabled(not busy)
         self._btn_clear_doc.setEnabled(not busy)
+        self._name_prefix_input.setEnabled(not busy)
+        self._name_suffix_input.setEnabled(not busy)
+        self._duration_tolerance_input.setEnabled(not busy)
+        for checkbox in self._field_checkboxes.values():
+            checkbox.setEnabled(not busy)
         self._theme_combo.setEnabled(not busy)
         self._filter_combo.setEnabled(not busy)
         self._btn_archive_project.setEnabled(not busy)
         self._btn_reset_project.setEnabled(not busy)
+        self._btn_switch_project.setEnabled(not busy)
+        self._btn_refresh_projects.setEnabled(not busy)
+        self._btn_history.setEnabled(not busy)
+        self._btn_apply_suggestions.setEnabled(not busy)
+        self._project_selector.setEnabled(not busy)
         if not busy:
             self._update_button_states()
         else:
@@ -577,7 +976,7 @@ class MainWindow(QMainWindow):
             )
 
         def on_success(results):
-            self._audios.extend(results)
+            added, updated = self._merge_audio_results(results)
             source_dirs = [
                 os.path.dirname(path) for path in file_paths if os.path.dirname(path)
             ]
@@ -586,11 +985,19 @@ class MainWindow(QMainWindow):
             self._update_status_labels()
             self._update_summary_cards()
             self._update_source_labels()
+            self._refresh_match_preview()
             self._update_empty_state()
             self._update_button_states()
+            self._save_project_state()
             first_dir = os.path.dirname(file_paths[0])
             if first_dir:
                 self._settings.setValue("paths/audio_file_dir", first_dir)
+            if updated > 0:
+                QMessageBox.information(
+                    self,
+                    "导入完成",
+                    f"新增 {added} 个，覆盖更新 {updated} 个同路径音频。",
+                )
 
         self._run_with_progress("导入音频", "正在读取音频文件...", len(file_paths), task_fn, on_success)
 
@@ -616,15 +1023,23 @@ class MainWindow(QMainWindow):
             )
 
         def on_success(results):
-            self._audios.extend(results)
+            added, updated = self._merge_audio_results(results)
             self._merge_audio_source_dirs([dir_path])
             self._clear_report_data()
             self._update_status_labels()
             self._update_summary_cards()
             self._update_source_labels()
+            self._refresh_match_preview()
             self._update_empty_state()
             self._update_button_states()
+            self._save_project_state()
             self._settings.setValue("paths/audio_dir", dir_path)
+            if updated > 0:
+                QMessageBox.information(
+                    self,
+                    "导入完成",
+                    f"新增 {added} 个，覆盖更新 {updated} 个同路径音频。",
+                )
 
         self._run_with_progress("导入音频文件夹", "正在读取音频文件...", len(file_paths), task_fn, on_success)
 
@@ -658,8 +1073,10 @@ class MainWindow(QMainWindow):
             self._update_status_labels()
             self._update_summary_cards()
             self._update_source_labels()
+            self._refresh_match_preview()
             self._update_empty_state()
             self._update_button_states()
+            self._save_project_state()
             doc_dir = os.path.dirname(file_path)
             if doc_dir:
                 self._settings.setValue("paths/doc_dir", doc_dir)
@@ -694,8 +1111,10 @@ class MainWindow(QMainWindow):
         self._update_status_labels()
         self._update_summary_cards()
         self._update_source_labels()
+        self._refresh_match_preview()
         self._update_empty_state()
         self._update_button_states()
+        self._save_project_state()
 
     def on_clear_doc(self) -> None:
         """清空已导入文档，保留音频。"""
@@ -705,8 +1124,10 @@ class MainWindow(QMainWindow):
         self._update_status_labels()
         self._update_summary_cards()
         self._update_source_labels()
+        self._refresh_match_preview()
         self._update_empty_state()
         self._update_button_states()
+        self._save_project_state()
 
     def on_archive_project(self) -> None:
         """归档当前项目并创建新项目。"""
@@ -761,12 +1182,51 @@ class MainWindow(QMainWindow):
 
         self._start_new_project()
 
+    def on_switch_project(self) -> None:
+        """切换到选中的活动项目或恢复归档项目。"""
+        ref = self._project_selector.currentData()
+        if not isinstance(ref, str):
+            return
+        scope, selected_project_id = self._parse_project_ref(ref)
+        if scope == "active" and selected_project_id == self._project_id:
+            return
+
+        self._save_project_state()
+
+        if scope == "archive":
+            reply = QMessageBox.question(
+                self,
+                "恢复归档项目",
+                f"将恢复并切换到归档项目：{selected_project_id}\n是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                restored_project_id = self._project_store.restore_project(selected_project_id)
+            except Exception as e:
+                QMessageBox.critical(self, "恢复失败", str(e))
+                return
+            self._project_id = restored_project_id
+        else:
+            self._project_id = selected_project_id
+
+        self._settings.setValue("project/current_id", self._project_id)
+        self._load_project_state(self._project_id, archived=False)
+        self._refresh_project_selector()
+
     # ================================================================
     # 校验执行
     # ================================================================
 
     def on_validate(self) -> None:
         """调用 ValidationEngine 执行校验，将结果传递给 ResultTableWidget"""
+        self._apply_name_rules()
+        if not self._apply_compare_rules(show_error=True):
+            return
+        self._save_project_state()
+
         def task_fn(progress_cb, should_cancel):
             return self._validation_engine.validate_with_progress(
                 self._audios, self._specs, progress_cb, should_cancel
@@ -779,6 +1239,11 @@ class MainWindow(QMainWindow):
             self._update_summary_cards()
             self._update_empty_state()
             self._update_button_states()
+            try:
+                self._save_validation_snapshot(self._report)
+            except Exception as e:
+                QMessageBox.warning(self, "历史保存失败", str(e))
+            self._save_project_state()
 
         total = len(self._audios) + len(self._specs)
         self._run_with_progress("校验中", "正在校验参数...", total, task_fn, on_success)
@@ -816,6 +1281,97 @@ class MainWindow(QMainWindow):
                 self._settings.setValue("paths/export_dir", export_parent)
         except Exception as e:
             QMessageBox.critical(self, "导出失败", f"导出过程出错:\n{e}")
+
+    def on_apply_match_suggestions(self) -> None:
+        """Apply suggested prefix/suffix rules from preview."""
+        if not self._audios or not self._specs:
+            QMessageBox.information(self, "提示", "请先同时导入音频与参数文档")
+            return
+        preview = self._validation_engine.preview_matching(self._audios, self._specs)
+        if not preview.suggested_prefixes and not preview.suggested_suffixes:
+            QMessageBox.information(self, "提示", "当前没有可应用的匹配建议")
+            return
+
+        prefixes, suffixes = self._get_name_rules()
+        prefix_set = set(prefixes)
+        suffix_set = set(suffixes)
+        merged_prefixes = prefixes + [value for value in preview.suggested_prefixes if value not in prefix_set]
+        merged_suffixes = suffixes + [value for value in preview.suggested_suffixes if value not in suffix_set]
+        self._name_prefix_input.setText(",".join(merged_prefixes))
+        self._name_suffix_input.setText(",".join(merged_suffixes))
+        self._apply_name_rules()
+        self._refresh_match_preview()
+        self._save_project_state()
+
+    def _build_validation_snapshot(self, report: ValidationReport) -> dict:
+        prefixes, suffixes = self._get_name_rules()
+        enabled_fields, tolerance = self._validation_engine.get_compare_rules()
+        summary = report.summary
+        return {
+            "run_at": datetime.now().isoformat(timespec="seconds"),
+            "project_id": self._project_id,
+            "audio_count": len(self._audios),
+            "spec_count": len(self._specs),
+            "doc_name": self._current_doc_name,
+            "name_rules": {
+                "prefixes": prefixes,
+                "suffixes": suffixes,
+            },
+            "compare_rules": {
+                "enabled_fields": enabled_fields,
+                "duration_tolerance": tolerance,
+            },
+            "summary": {
+                "total": summary.total,
+                "passed": summary.passed,
+                "failed": summary.failed,
+                "unmatched": summary.unmatched,
+                "missing": summary.missing,
+                "read_error": summary.read_error,
+            },
+        }
+
+    def _save_validation_snapshot(self, report: ValidationReport) -> None:
+        snapshot = self._build_validation_snapshot(report)
+        self._project_store.append_validation_history(self._project_id, snapshot)
+
+    def on_show_history(self) -> None:
+        """Show latest validation snapshots for current project."""
+        history = self._project_store.load_validation_history(self._project_id, limit=10)
+        if not history:
+            QMessageBox.information(self, "校验历史", "当前项目还没有校验历史。")
+            return
+
+        lines: list[str] = []
+        for index, entry in enumerate(history):
+            run_at = str(entry.get("run_at", "-"))
+            summary = entry.get("summary", {})
+            if not isinstance(summary, dict):
+                summary = {}
+            failed = int(summary.get("failed", 0) or 0)
+            unmatched = int(summary.get("unmatched", 0) or 0)
+            missing = int(summary.get("missing", 0) or 0)
+            read_error = int(summary.get("read_error", 0) or 0)
+            passed = int(summary.get("passed", 0) or 0)
+            total = int(summary.get("total", 0) or 0)
+            line = (
+                f"{index + 1}. {run_at} | 总计 {total} | 通过 {passed} | "
+                f"失败 {failed} | 未匹配 {unmatched} | 缺失 {missing} | 读取失败 {read_error}"
+            )
+            if index + 1 < len(history):
+                prev_summary = history[index + 1].get("summary", {})
+                if isinstance(prev_summary, dict):
+                    delta_failed = failed - int(prev_summary.get("failed", 0) or 0)
+                    delta_unmatched = unmatched - int(prev_summary.get("unmatched", 0) or 0)
+                    delta_missing = missing - int(prev_summary.get("missing", 0) or 0)
+                    if delta_failed or delta_unmatched or delta_missing:
+                        line = (
+                            f"{line} | 变化: 失败 {delta_failed:+d}, "
+                            f"未匹配 {delta_unmatched:+d}, 缺失 {delta_missing:+d}"
+                        )
+            lines.append(line)
+
+        QMessageBox.information(self, "校验历史（最近10次）", "\n".join(lines))
 
     def on_show_help(self) -> None:
         """显示使用教程对话框"""

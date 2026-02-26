@@ -236,8 +236,18 @@ class ResultTableWidget(QTableWidget):
         spec_name = result.spec.file_name if result.spec is not None else "-"
         audio_name_item = QTableWidgetItem(audio_name)
         spec_name_item = QTableWidgetItem(spec_name)
-        self._apply_name_item_style(audio_name_item, is_audio=True, has_value=result.audio is not None)
-        self._apply_name_item_style(spec_name_item, is_audio=False, has_value=result.spec is not None)
+        self._apply_name_item_style(
+            audio_name_item,
+            is_audio=True,
+            has_value=result.audio is not None,
+            status=result.status,
+        )
+        self._apply_name_item_style(
+            spec_name_item,
+            is_audio=False,
+            has_value=result.spec is not None,
+            status=result.status,
+        )
         self.setItem(row_idx, 0, audio_name_item)
         self.setItem(row_idx, 1, spec_name_item)
 
@@ -295,9 +305,13 @@ class ResultTableWidget(QTableWidget):
         *,
         is_audio: bool,
         has_value: bool,
+        status: ValidationStatus,
     ) -> None:
         """Set visual style for audio/doc name cells."""
         if not has_value:
+            return
+        if is_audio and status == ValidationStatus.UNMATCHED:
+            item.setForeground(self._mismatch_font_color)
             return
         if is_audio:
             item.setForeground(_AUDIO_NAME_COLOR)

@@ -32,3 +32,65 @@ def test_archive_project_moves_folder(tmp_path: Path) -> None:
     assert not store.get_active_project_dir(project_id).exists()
     assert archived_path.parent.name == "archive"
 
+
+def test_project_state_save_and_load(tmp_path: Path) -> None:
+    store = ProjectStore(base_dir=tmp_path)
+    project_id = store.create_project()
+    state = {
+        "audio_files": ["/tmp/a.wav"],
+        "doc_path": "/tmp/spec.xlsx",
+        "name_rules": {"prefixes": ["bgm_"], "suffixes": ["_final"]},
+    }
+
+    store.save_project_state(project_id, state)
+    loaded = store.load_project_state(project_id)
+
+    assert loaded is not None
+    assert loaded["audio_files"] == ["/tmp/a.wav"]
+    assert loaded["name_rules"]["prefixes"] == ["bgm_"]
+
+
+def test_list_projects_and_restore_archived(tmp_path: Path) -> None:
+    store = ProjectStore(base_dir=tmp_path)
+    project_id = store.create_project()
+    store.ensure_project_dir(project_id).joinpath("docs", "a.txt").parent.mkdir(parents=True, exist_ok=True)
+    store.ensure_project_dir(project_id).joinpath("docs", "a.txt").write_text("x", encoding="utf-8")
+
+    store.archive_project(project_id)
+    archived = store.list_archived_projects()
+    assert project_id in archived
+
+    restored_id = store.restore_project(project_id)
+    assert restored_id in store.list_active_projects()
+    assert project_id not in store.list_archived_projects()
+
+
+def test_append_and_load_validation_history(tmp_path: Path) -> None:
+    store = ProjectStore(base_dir=tmp_path)
+    project_id = store.create_project()
+    first = {"run_at": "2026-02-26T20:00:00", "summary": {"failed": 3}}
+    second = {"run_at": "2026-02-26T20:10:00", "summary": {"failed": 1}}
+
+    store.append_validation_history(project_id, first)
+    store.append_validation_history(project_id, second)
+    history = store.load_validation_history(project_id)
+
+    assert len(history) == 2
+    assert history[0]["summary"]["failed"] == 1
+    assert history[1]["summary"]["failed"] == 3
+
+
+def test_load_validation_history_with_limit(tmp_path: Path) -> None:
+    store = ProjectStore(base_dir=tmp_path)
+    project_id = store.create_project()
+    for index in range(5):
+        store.append_validation_history(
+            project_id,
+            {"run_at": f"2026-02-26T20:0{index}:00", "summary": {"failed": index}},
+        )
+
+    history = store.load_validation_history(project_id, limit=2)
+
+    assert len(history) == 2
+    assert history[0]["summary"]["failed"] == 4
+    assert history[1]["summary"]["failed"] == 3

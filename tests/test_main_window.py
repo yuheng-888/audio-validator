@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.models import AudioMetadata, ExpectedSpec
+from src.models import (
+    AudioMetadata,
+    ExpectedSpec,
+    ValidationReport,
+    ValidationResult,
+    ValidationStatus,
+    ValidationSummary,
+)
 from src.project_store import ProjectStore
 from src.ui.main_window import MainWindow
 
@@ -82,3 +89,43 @@ def test_doc_is_copied_into_project_storage(tmp_path: Path) -> None:
     assert "active" in copied_path.parts
     assert copied_path.name == "spec.csv"
 
+
+def test_match_preview_label_shows_rule_suggestion() -> None:
+    window = MainWindow()
+    window._name_prefix_input.clear()
+    window._name_suffix_input.clear()
+    window._apply_name_rules()
+    window._audios = [_audio("bgm_song.wav")]
+    window._specs = [_spec("song")]
+
+    window._refresh_match_preview()
+
+    assert "建议去前缀" in window._match_preview_label.text()
+    assert "bgm" in window._match_preview_label.text()
+
+
+def test_validation_snapshot_contains_rule_config() -> None:
+    window = MainWindow()
+    window._name_prefix_input.setText("bgm_")
+    window._name_suffix_input.setText("_final")
+    window._duration_tolerance_input.setText("0.5")
+    window._field_checkboxes["bit_depth"].setChecked(False)
+    window._apply_compare_rules()
+    report = ValidationReport(
+        results=[ValidationResult(file_name="a.wav", status=ValidationStatus.PASSED, comparisons=[])],
+        summary=ValidationSummary(
+            total=1,
+            passed=1,
+            failed=0,
+            unmatched=0,
+            missing=0,
+            read_error=0,
+        ),
+    )
+
+    snapshot = window._build_validation_snapshot(report)
+
+    assert snapshot["name_rules"]["prefixes"] == ["bgm_"]
+    assert snapshot["name_rules"]["suffixes"] == ["_final"]
+    assert snapshot["compare_rules"]["duration_tolerance"] == 0.5
+    assert "bit_depth" not in snapshot["compare_rules"]["enabled_fields"]

@@ -46,7 +46,8 @@ echo "=== 开始制作 DMG 镜像 ==="
 
 # 1. 移除隔离属性（解决 Gatekeeper 拦截）
 echo ">>> 移除隔离属性..."
-xattr -cr "$APP_PATH"
+# 某些系统文件可能返回 Invalid argument，不应中断打包流程
+xattr -cr "$APP_PATH" 2>/dev/null || true
 
 # 2. 创建临时目录
 echo ">>> 准备 DMG 内容..."
